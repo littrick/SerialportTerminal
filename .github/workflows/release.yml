@@ -1,0 +1,220 @@
+# 自动发布工作流：版本号 bump -> 打 tag -> 多平台打包 -> 创建 GitHub Release。
+# 参考 littrick/vscode-serial-terminal 的 Release.yaml，版本管理/打包替换为 Cargo/Rust。
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      update_version:
+        type: choice
+        description: "Select the type of version update"
+        options:
+          - patch
+          - minor
+          - major
+          - specify
+        default: patch
+
+      is_prerelease:
+        type: boolean
+        description: "Is this a pre-release?"
+        default: false
+
+      specify_version:
+        type: string
+        description: "Specify a custom version (X.Y.Z, overrides update_version)"
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: bump version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      tag: ${{ steps.bump.outputs.tag }}
+      changelog: ${{ steps.changelog.outputs.url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Install cargo-edit
+        run: cargo install cargo-edit --locked
+
+      - name: Bump version and tag
+        id: bump
+        env:
+          UPDATE: ${{ inputs.update_version }}
+          SPECIFY: ${{ inputs.specify_version }}
+          PRERELEASE: ${{ inputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF}" != refs/heads/* ]]; then
+            echo "Release must be dispatched on a branch, got ${GITHUB_REF}" >&2
+            exit 1
+          fi
+          BRANCH="${GITHUB_REF_NAME}"
+
+          # 在创建新 tag 之前记录上一个正式 tag，供 changelog 使用
+          PREV_TAG=$(git describe --tags --abbrev=0 --exclude='*-pre' 2>/dev/null || true)
+
+          if [ "$UPDATE" = "specify" ]; then
+            SPEC="${SPECIFY#v}"
+            if [[ ! "$SPEC" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "specify_version must be X.Y.Z, got: ${SPECIFY}" >&2
+              exit 1
+            fi
+            cargo set-version "$SPEC"
+          else
+            cargo set-version --bump "$UPDATE"
+          fi
+
+          VERSION=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "serialport_terminal") | .version')
+
+          # 预发布只体现在 tag 和 Release 标记上，Cargo.toml 保持 X.Y.Z
+          if [ "$PRERELEASE" = "true" ]; then
+            TAG="v${VERSION}-pre"
+          else
+            TAG="v${VERSION}"
+          fi
+
+          git add Cargo.toml
+          git commit -m "Bump version to ${VERSION}"
+          git tag "$TAG"
+
+          git push origin "HEAD:${BRANCH}"
+          git push origin "$TAG"
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build changelog link
+        id: changelog
+        run: |
+          set -euo pipefail
+          NEW_TAG="${{ steps.bump.outputs.tag }}"
+          PREV_TAG="${{ steps.bump.outputs.prev_tag }}"
+          if [ -n "$PREV_TAG" ]; then
+            URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${NEW_TAG}"
+          else
+            URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commits/${NEW_TAG}"
+          fi
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
+          echo "Changelog: ${URL}"
+
+  # 打包矩阵与 package.yml 保持一致；这里按新 tag 构建，
+  # 避免复用工作流时 checkout 到触发时的旧 commit。
+  build:
+    name: package ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools libudev-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${{ matrix.target }}"
+          case "$target" in
+            *windows*) bin_name="serialport_terminal.exe" ;;
+            *) bin_name="serialport_terminal" ;;
+          esac
+
+          bin="target/${target}/release/${bin_name}"
+          test -f "$bin"
+
+          pkg_root="target/package"
+          pkg_dir="${pkg_root}/${target}"
+          mkdir -p "$pkg_dir"
+          cp "$bin" "$pkg_dir/"
+          cp LICENSE "$pkg_dir/"
+
+          package="${pkg_root}/serialport_terminal_${target}.tar.gz"
+          tar -czf "$package" -C "$pkg_root" "$target"
+
+          echo "PACKAGE=$package" >> "$GITHUB_ENV"
+          ls -lh "$package"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.PACKAGE }}
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    name: create release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Show packages
+        run: ls -R artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Release ${{ needs.prepare.outputs.tag }}
+          body: |
+            **Full Changelog**: ${{ needs.prepare.outputs.changelog }}
+          prerelease: ${{ inputs.is_prerelease }}
+          files: artifacts/**/*
