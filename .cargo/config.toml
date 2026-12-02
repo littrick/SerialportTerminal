@@ -1,0 +1,7 @@
+# Linux musl 目标使用 musl-gcc 链接（runner 上通过 musl-tools 安装）。
+# 两个 musl 目标都在对应架构的原生 runner 上构建，因此同一个 musl-gcc 即可。
+[target.x86_64-unknown-linux-musl]
+linker = "musl-gcc"
+
+[target.aarch64-unknown-linux-musl]
+linker = "musl-gcc"
