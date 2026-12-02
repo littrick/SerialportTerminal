@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 
 /// a serialport terminal
@@ -52,6 +54,14 @@ pub struct ConnectArgs {
     /// Escape prefix key: ^A, 0x01, a single ASCII char, or none
     #[arg(long, default_value = "^A")]
     pub escape: String,
+
+    /// Append RX/TX traffic to this log file (created if missing)
+    #[arg(long)]
+    pub log: Option<PathBuf>,
+
+    /// Prefix each log chunk with a UTC timestamp and RX/TX marker
+    #[arg(long, requires = "log")]
+    pub log_timestamps: bool,
 }
 
 /// 解析 `^A` / `0x01` / 单字符 / `none` 形式的 Escape 前缀。

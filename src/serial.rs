@@ -11,6 +11,8 @@ use std::{
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 use tokio::sync::mpsc;
 
+use crate::log::{Direction, LogEntry};
+
 pub const READ_TIMEOUT: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Debug)]
@@ -54,6 +56,7 @@ impl SerialIo {
     pub fn start(
         config: &SerialConfig,
         events: mpsc::Sender<SerialEvent>,
+        log: Option<mpsc::Sender<LogEntry>>,
     ) -> anyhow::Result<Self> {
         let mut port = open_port(config)?;
         if let Some(rts) = config.rts {
@@ -71,6 +74,7 @@ impl SerialIo {
         let reader_stop = stop.clone();
         let reader_notified = notified.clone();
         let reader_events = events.clone();
+        let reader_log = log.clone();
         let mut reader = reader_port;
         thread::Builder::new()
             .name("serial-reader".into())
@@ -80,6 +84,10 @@ impl SerialIo {
                     match reader.read(&mut buf) {
                         Ok(0) => {}
                         Ok(n) => {
+                            if let Some(log) = &reader_log {
+                                let _ = log
+                                    .try_send(LogEntry::new(Direction::Rx, buf[..n].to_vec()));
+                            }
                             if reader_events
                                 .blocking_send(SerialEvent::Data(buf[..n].to_vec()))
                                 .is_err()
@@ -101,6 +109,7 @@ impl SerialIo {
 
         let writer_stop = stop.clone();
         let writer_notified = notified;
+        let writer_log = log;
         let mut writer = port;
         thread::Builder::new()
             .name("serial-writer".into())
@@ -111,10 +120,18 @@ impl SerialIo {
                     };
 
                     let result: Result<(), String> = match cmd {
-                        SerialCmd::Write(data) => writer
-                            .write_all(&data)
-                            .and_then(|_| writer.flush())
-                            .map_err(|e| e.to_string()),
+                        SerialCmd::Write(data) => {
+                            let result = writer.write_all(&data).and_then(|_| writer.flush());
+                            if result.is_ok() {
+                                if let Some(log) = &writer_log {
+                                    let _ = log.try_send(LogEntry::new(
+                                        Direction::Tx,
+                                        data.clone(),
+                                    ));
+                                }
+                            }
+                            result.map_err(|e| e.to_string())
+                        }
                         SerialCmd::SetBaud(baud) => {
                             writer.set_baud_rate(baud).map_err(|e| e.to_string())
                         }

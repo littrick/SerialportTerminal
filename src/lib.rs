@@ -1,5 +1,6 @@
 mod cli;
 mod keys;
+mod log;
 mod serial;
 mod terminal;
 
@@ -9,6 +10,7 @@ use anyhow::Context;
 use clap::Parser;
 use cli::*;
 use keys::{Action, KeyStateMachine};
+use log::{LogConfig, Logger};
 use serial::{SerialCmd, SerialConfig, SerialEvent, SerialIo};
 use serialport::{DataBits, FlowControl, Parity, SerialPortInfo, StopBits};
 use terminal::*;
@@ -71,6 +73,14 @@ const HELP_TEXT: &[u8] =
 
 async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
     let escape = parse_escape(&args.escape)?;
+    let logger = match &args.log {
+        Some(path) => Some(Logger::start(&LogConfig {
+            path: path.clone(),
+            timestamps: args.log_timestamps,
+        })?),
+        None => None,
+    };
+    let log_sender = logger.as_ref().map(|logger| logger.sender());
 
     let data_bits = match args.data_bits {
         5 => DataBits::Five,
@@ -119,7 +129,11 @@ async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
     };
 
     let (event_tx, mut event_rx) = mpsc::channel::<SerialEvent>(256);
-    let mut io = Some(SerialIo::start(&config, event_tx.clone())?);
+    let mut io = Some(SerialIo::start(
+        &config,
+        event_tx.clone(),
+        log_sender.clone(),
+    )?);
 
     let terminal = Terminal::new();
     let (mut reader, mut writer) = terminal.split();
@@ -162,12 +176,26 @@ async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
                             writer.write_all(HELP_TEXT).await?;
                             writer.flush().await?;
                         }
-                        Action::ToggleLog => {
-                            writer
-                                .write_all(b"\r\n[serial] logging is not configured\r\n")
-                                .await?;
-                            writer.flush().await?;
-                        }
+                        Action::ToggleLog => match &logger {
+                            Some(logger) => {
+                                let enabled = logger.toggle();
+                                let msg = if enabled {
+                                    "\r\n[serial] log on\r\n"
+                                } else {
+                                    "\r\n[serial] log off\r\n"
+                                };
+                                writer.write_all(msg.as_bytes()).await?;
+                                writer.flush().await?;
+                            }
+                            None => {
+                                writer
+                                    .write_all(
+                                        b"\r\n[serial] no log configured (use --log <path>)\r\n",
+                                    )
+                                    .await?;
+                                writer.flush().await?;
+                            }
+                        },
                         Action::Bell => {
                             writer.write_all(b"\x07").await?;
                             writer.flush().await?;
@@ -211,7 +239,7 @@ async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
                 }
             } => {
                 retry_at = None;
-                match SerialIo::start(&config, event_tx.clone()) {
+                match SerialIo::start(&config, event_tx.clone(), log_sender.clone()) {
                     Ok(new_io) => {
                         cmd_tx = Some(new_io.sender());
                         io = Some(new_io);
