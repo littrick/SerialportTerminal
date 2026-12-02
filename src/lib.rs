@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context;
 use clap::Parser;
 use cli::*;
-use serialport::SerialPortInfo;
+use serialport::{DataBits, FlowControl, Parity, SerialPortInfo, StopBits};
 use terminal::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -18,7 +18,7 @@ pub async fn run_terminal() -> anyhow::Result<()> {
 
     match args.command {
         Command::List => list()?,
-        Command::Connect { port, baud_rate } => connect(port, baud_rate).await?,
+        Command::Connect(args) => connect(args).await?,
     }
 
     Ok(())
@@ -61,10 +61,56 @@ fn serialport2str(info: &SerialPortInfo) -> String {
     format!("[{}]: {}", info.port_name, type_str)
 }
 
-async fn connect(name: String, baud_rate: u32) -> anyhow::Result<()> {
-    let port = serialport::new(name, baud_rate)
-        .timeout(Duration::from_millis(10))
-        .open()?;
+async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
+    let data_bits = match args.data_bits {
+        5 => DataBits::Five,
+        6 => DataBits::Six,
+        7 => DataBits::Seven,
+        _ => DataBits::Eight,
+    };
+    let parity = match args.parity {
+        ParityArg::None => Parity::None,
+        ParityArg::Odd => Parity::Odd,
+        ParityArg::Even => Parity::Even,
+    };
+    let stop_bits = match args.stop_bits {
+        1 => StopBits::One,
+        _ => StopBits::Two,
+    };
+    let flow_control = match args.flow_control {
+        FlowArg::None => FlowControl::None,
+        FlowArg::Software => FlowControl::Software,
+        FlowArg::Hardware => FlowControl::Hardware,
+    };
+    let dtr = match args.dtr {
+        DtrArg::On => Some(true),
+        DtrArg::Off => Some(false),
+        DtrArg::Keep => None,
+    };
+    let rts = match args.rts {
+        RtsArg::On => Some(true),
+        RtsArg::Off => Some(false),
+        RtsArg::Keep => None,
+    };
+
+    if flow_control == FlowControl::Hardware && rts.is_some() {
+        anyhow::bail!("--rts cannot be used together with --flow-control hardware");
+    }
+
+    let mut builder = serialport::new(&args.port, args.baud_rate)
+        .data_bits(data_bits)
+        .parity(parity)
+        .stop_bits(stop_bits)
+        .flow_control(flow_control)
+        .timeout(Duration::from_millis(10));
+    if let Some(dtr) = dtr {
+        builder = builder.dtr_on_open(dtr);
+    }
+
+    let mut port = builder.open()?;
+    if let Some(rts) = rts {
+        port.write_request_to_send(rts)?;
+    }
     let one_port = Arc::new(Mutex::new(port));
     let terminal = Terminal::new();
     let (mut reader, mut writer) = terminal.split();
