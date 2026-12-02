@@ -48,6 +48,61 @@ pub struct ConnectArgs {
     /// RTS state after open: on, off, keep
     #[arg(long, value_enum, default_value_t = RtsArg::Keep)]
     pub rts: RtsArg,
+
+    /// Escape prefix key: ^A, 0x01, a single ASCII char, or none
+    #[arg(long, default_value = "^A")]
+    pub escape: String,
+}
+
+/// 解析 `^A` / `0x01` / 单字符 / `none` 形式的 Escape 前缀。
+pub fn parse_escape(value: &str) -> anyhow::Result<Option<u8>> {
+    let value = value.trim();
+
+    if value.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        let byte = u8::from_str_radix(hex, 16)
+            .map_err(|_| anyhow::anyhow!("invalid hex escape: {value}"))?;
+        return Ok(Some(byte));
+    }
+
+    if let Some(rest) = value.strip_prefix('^') {
+        let mut chars = rest.chars();
+        let ch = chars
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("empty escape sequence"))?;
+        if chars.next().is_some() {
+            anyhow::bail!("escape must be a single character, e.g. ^A");
+        }
+
+        let byte = match ch {
+            '?' => 0x7f,
+            '@' => 0x00,
+            '[' => 0x1b,
+            '\\' => 0x1c,
+            ']' => 0x1d,
+            '^' => 0x1e,
+            '_' => 0x1f,
+            c if c.is_ascii_alphabetic() => (c.to_ascii_uppercase() as u8) & 0x1f,
+            _ => anyhow::bail!("invalid caret escape: {value}"),
+        };
+        return Ok(Some(byte));
+    }
+
+    let mut chars = value.chars();
+    let ch = chars
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty escape"))?;
+    if chars.next().is_some() || !ch.is_ascii() {
+        anyhow::bail!("escape must be a single ASCII char, ^X, 0xNN, or none");
+    }
+
+    Ok(Some(ch as u8))
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

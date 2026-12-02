@@ -1,4 +1,5 @@
 mod cli;
+mod keys;
 mod serial;
 mod terminal;
 
@@ -7,6 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use cli::*;
+use keys::{Action, KeyStateMachine};
 use serial::{SerialCmd, SerialConfig, SerialEvent, SerialIo};
 use serialport::{DataBits, FlowControl, Parity, SerialPortInfo, StopBits};
 use terminal::*;
@@ -64,7 +66,12 @@ fn serialport2str(info: &SerialPortInfo) -> String {
     format!("[{}]: {}", info.port_name, type_str)
 }
 
+const HELP_TEXT: &[u8] =
+    b"\r\n[serial] Ctrl+A ? help | q quit | l toggle log | Ctrl+A Ctrl+A send 0x01\r\n";
+
 async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
+    let escape = parse_escape(&args.escape)?;
+
     let data_bits = match args.data_bits {
         5 => DataBits::Five,
         6 => DataBits::Six,
@@ -117,14 +124,14 @@ async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
     let terminal = Terminal::new();
     let (mut reader, mut writer) = terminal.split();
     writer
-        .write_all(b"Connected to serial port. Press `CTRL+A CTRL+A` to exit.\r\n")
+        .write_all(b"Connected to serial port. Ctrl+A ? for help.\r\n")
         .await?;
     writer.flush().await?;
 
     let mut cmd_tx = io.as_ref().map(|io| io.sender());
     let mut buf = vec![0u8; 4096];
     let mut responder = SizeResponder::new();
-    let mut ctl_a_pressed = false;
+    let mut keys = KeyStateMachine::new(escape);
     let mut retry_at: Option<Instant> = None;
     let mut backoff = Duration::from_millis(500);
 
@@ -138,23 +145,38 @@ async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
                     break;
                 }
 
-                if n == 1 {
-                    if ctl_a_pressed && buf[0] == 0x01 {
-                        writer
-                            .write_all(b"\r\nCtrl+A Ctrl+A detected. Exiting...\r\n")
-                            .await?;
-                        writer.flush().await?;
-                        break;
+                let mut quit = false;
+                for action in keys.feed(&buf[..n]) {
+                    match action {
+                        Action::Forward(bytes) => {
+                            let send_failed = match &cmd_tx {
+                                Some(tx) => tx.send(SerialCmd::Write(bytes)).await.is_err(),
+                                None => true,
+                            };
+                            if send_failed {
+                                cmd_tx = None;
+                            }
+                        }
+                        Action::Quit => quit = true,
+                        Action::Help => {
+                            writer.write_all(HELP_TEXT).await?;
+                            writer.flush().await?;
+                        }
+                        Action::ToggleLog => {
+                            writer
+                                .write_all(b"\r\n[serial] logging is not configured\r\n")
+                                .await?;
+                            writer.flush().await?;
+                        }
+                        Action::Bell => {
+                            writer.write_all(b"\x07").await?;
+                            writer.flush().await?;
+                        }
                     }
-                    ctl_a_pressed = buf[0] == 0x01;
                 }
 
-                let send_failed = match &cmd_tx {
-                    Some(tx) => tx.send(SerialCmd::Write(buf[..n].to_vec())).await.is_err(),
-                    None => true,
-                };
-                if send_failed {
-                    cmd_tx = None;
+                if quit {
+                    break;
                 }
             }
             event = event_rx.recv() => {
