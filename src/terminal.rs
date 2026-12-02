@@ -135,3 +135,79 @@ impl AsyncWrite for TerminalWriter {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CsiState {
+    Normal,
+    Esc,
+    Csi,
+}
+
+/// 拦截远端发来的终端能力查询，并用本地控制台尺寸作答。
+///
+/// 远端 `resize(1)` / shell 函数通常发送
+/// `ESC 7 ESC [ r ESC [ 999;999H ESC [ 6n ESC 8`，
+/// 期待收到 `ESC [ rows;cols R`（CPR，行;列）。
+pub struct SizeResponder {
+    state: CsiState,
+    seq: Vec<u8>,
+}
+
+impl SizeResponder {
+    pub fn new() -> Self {
+        Self {
+            state: CsiState::Normal,
+            seq: Vec::new(),
+        }
+    }
+
+    /// 返回 (需要转发给屏幕的字节, 需要回写给串口的应答)。
+    pub fn filter(&mut self, input: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let mut forward = Vec::with_capacity(input.len());
+        let mut replies = Vec::new();
+
+        for &b in input {
+            match self.state {
+                CsiState::Normal => {
+                    if b == 0x1b {
+                        self.seq.clear();
+                        self.seq.push(b);
+                        self.state = CsiState::Esc;
+                    } else {
+                        forward.push(b);
+                    }
+                }
+                CsiState::Esc => {
+                    self.seq.push(b);
+                    if b == b'[' {
+                        self.state = CsiState::Csi;
+                    } else {
+                        forward.extend_from_slice(&self.seq);
+                        self.seq.clear();
+                        self.state = CsiState::Normal;
+                    }
+                }
+                CsiState::Csi => {
+                    self.seq.push(b);
+                    if (0x40..=0x7e).contains(&b) {
+                        let params = &self.seq[2..self.seq.len() - 1];
+                        let (cols, rows) =
+                            crossterm::terminal::size().unwrap_or((80, 24));
+                        if b == b'n' && params == b"6" {
+                            // DSR -> CPR
+                            replies.push(format!("\x1b[{rows};{cols}R").into_bytes());
+                        } else if b == b't' && params == b"18" {
+                            // 报告字符区域尺寸
+                            replies.push(format!("\x1b[8;{rows};{cols}t").into_bytes());
+                        } else {
+                            forward.extend_from_slice(&self.seq);
+                        }
+                        self.seq.clear();
+                        self.state = CsiState::Normal;
+                    }
+                }
+            }
+        }
+
+        (forward, replies)
+    }
+}

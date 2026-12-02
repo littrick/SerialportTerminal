@@ -73,11 +73,28 @@ async fn connect(name: String, baud_rate: u32) -> anyhow::Result<()> {
     let port = one_port.clone();
     let read_task = async move {
         let mut buf = vec![0; 1024];
+        let mut responder = SizeResponder::new();
         loop {
-            match port.lock().await.read(buf.as_mut_slice()) {
+            let read_result = {
+                let mut port = port.lock().await;
+                port.read(buf.as_mut_slice())
+            };
+
+            match read_result {
+                Ok(0) => {}
                 Ok(len) => {
-                    writer.write(&buf[..len]).await.unwrap();
-                    writer.flush().await.unwrap();
+                    let (forward, replies) = responder.filter(&buf[..len]);
+                    if !forward.is_empty() {
+                        writer.write_all(&forward).await.unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    if !replies.is_empty() {
+                        let mut port = port.lock().await;
+                        for reply in replies {
+                            port.write_all(&reply).unwrap();
+                            port.flush().unwrap();
+                        }
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(e) => {
