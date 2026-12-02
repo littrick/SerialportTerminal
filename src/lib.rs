@@ -70,8 +70,46 @@ fn serialport2str(info: &SerialPortInfo) -> String {
     format!("[{}]: {}", info.port_name, type_str)
 }
 
-const HELP_TEXT: &[u8] =
-    b"\r\n[serial] Ctrl+A ? help | q quit | l toggle log | Ctrl+A Ctrl+A send 0x01\r\n";
+fn control_char_name(byte: u8) -> String {
+    match byte {
+        0x00 => "Ctrl+@".to_string(),
+        0x01..=0x1a => format!("Ctrl+{}", (b'A' + byte - 1) as char),
+        0x1b => "Ctrl+[".to_string(),
+        0x1c => "Ctrl+\\".to_string(),
+        0x1d => "Ctrl+]".to_string(),
+        0x1e => "Ctrl+^".to_string(),
+        0x1f => "Ctrl+_".to_string(),
+        0x7f => "Ctrl+?".to_string(),
+        0x20..=0x7e => (byte as char).to_string(),
+        _ => format!("0x{byte:02X}"),
+    }
+}
+
+fn help_text(escape: Option<u8>, log_enabled: Option<bool>) -> String {
+    let Some(name) = escape.map(control_char_name) else {
+        return "\r\n[serial] Local escape is disabled (--escape none).\r\n".to_string();
+    };
+
+    let log_desc = match log_enabled {
+        None => "toggle log (requires --log)",
+        Some(true) => "toggle log (on)",
+        Some(false) => "toggle log (off)",
+    };
+
+    let rows = [
+        ("?".to_string(), "show this help".to_string()),
+        ("q".to_string(), "quit".to_string()),
+        ("l".to_string(), log_desc.to_string()),
+        (format!("{name} twice"), "send literal 0x01".to_string()),
+    ];
+    let width = rows.iter().map(|(key, _)| key.len()).max().unwrap_or(0) + 2;
+
+    let mut text = format!("\r\n[serial] Escape prefix: {name}\r\n");
+    for (key, desc) in rows {
+        text.push_str(&format!("  {key:<width$}{desc}\r\n"));
+    }
+    text
+}
 
 async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
     let escape = parse_escape(&args.escape)?;
@@ -139,9 +177,13 @@ async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
 
     let terminal = Terminal::new().context("Failed to enable raw mode")?;
     let (mut reader, mut writer) = terminal.split();
-    writer
-        .write_all(b"Connected to serial port. Ctrl+A ? for help.\r\n")
-        .await?;
+    let banner = match escape.map(control_char_name) {
+        Some(name) => format!(
+            "Connected to serial port. Escape: {name} (press {name} ? for help).\r\n"
+        ),
+        None => "Connected to serial port. Local escape disabled.\r\n".to_string(),
+    };
+    writer.write_all(banner.as_bytes()).await?;
     writer.flush().await?;
 
     let mut cmd_tx = io.as_ref().map(|io| io.sender());
@@ -175,7 +217,9 @@ async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
                         }
                         Action::Quit => quit = true,
                         Action::Help => {
-                            writer.write_all(HELP_TEXT).await?;
+                            let text =
+                                help_text(escape, logger.as_ref().map(|logger| logger.is_enabled()));
+                            writer.write_all(text.as_bytes()).await?;
                             writer.flush().await?;
                         }
                         Action::ToggleLog => match &logger {
@@ -271,4 +315,34 @@ async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
 
     eprintln!("Terminal session ended.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_control_chars() {
+        assert_eq!(control_char_name(0x01), "Ctrl+A");
+        assert_eq!(control_char_name(0x14), "Ctrl+T");
+        assert_eq!(control_char_name(0x1d), "Ctrl+]");
+        assert_eq!(control_char_name(0x7f), "Ctrl+?");
+    }
+
+    #[test]
+    fn help_is_multiline_and_aligned() {
+        let text = help_text(Some(0x01), Some(true));
+        assert!(text.contains("Escape prefix: Ctrl+A"));
+        assert!(text.contains("show this help"));
+        assert!(text.contains("toggle log (on)"));
+        assert!(text.contains("Ctrl+A twice"));
+    }
+
+    #[test]
+    fn help_reflects_disabled_escape_and_missing_log() {
+        assert!(help_text(None, None).contains("escape is disabled"));
+        let text = help_text(Some(0x14), None);
+        assert!(text.contains("Escape prefix: Ctrl+T"));
+        assert!(text.contains("requires --log"));
+    }
 }

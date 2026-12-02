@@ -94,6 +94,10 @@ impl Logger {
     pub fn toggle(&self) -> bool {
         !self.enabled.fetch_xor(true, Ordering::Relaxed)
     }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
 }
 
 fn write_entry(
