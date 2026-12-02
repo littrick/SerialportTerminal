@@ -1,4 +1,11 @@
-use std::{marker::PhantomData, pin::Pin, sync::Arc};
+use std::{
+    marker::PhantomData,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc,
+    },
+};
 use tokio::io::{AsyncRead, AsyncWrite, Stdin, Stdout, stdin, stdout};
 
 #[cfg(windows)]
@@ -43,27 +50,52 @@ mod win_input {
     }
 }
 
-pub struct Terminal {
+static ORIGINAL_INPUT_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+static RAW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 幂等地恢复终端状态，Drop 和 panic hook 共用。
+pub fn restore_terminal() {
+    if RAW_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+
     #[cfg(windows)]
-    original_input_mode: Option<u32>,
+    {
+        let mode = ORIGINAL_INPUT_MODE.swap(u32::MAX, Ordering::SeqCst);
+        if mode != u32::MAX {
+            win_input::set_input_mode(mode);
+        }
+    }
+}
+
+pub fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        default_hook(info);
+    }));
+}
+
+pub struct Terminal {
     _marker: PhantomData<()>,
 }
 
 impl Terminal {
-    pub fn new() -> Self {
+    pub fn new() -> std::io::Result<Self> {
         #[cfg(windows)]
-        let original_input_mode = win_input::get_input_mode();
+        if let Some(mode) = win_input::get_input_mode() {
+            ORIGINAL_INPUT_MODE.store(mode, Ordering::SeqCst);
+        }
 
-        crossterm::terminal::enable_raw_mode().expect("Failed to enable raw mode");
+        crossterm::terminal::enable_raw_mode()?;
+        RAW_ACTIVE.store(true, Ordering::SeqCst);
 
         #[cfg(windows)]
         win_input::enable_vt_input();
 
-        Terminal {
-            #[cfg(windows)]
-            original_input_mode,
+        Ok(Terminal {
             _marker: PhantomData,
-        }
+        })
     }
 
     pub fn split(self) -> (impl AsyncRead, impl AsyncWrite) {
@@ -83,11 +115,7 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        #[cfg(windows)]
-        if let Some(mode) = self.original_input_mode {
-            win_input::set_input_mode(mode);
-        }
-        let _ = crossterm::terminal::disable_raw_mode();
+        restore_terminal();
     }
 }
 

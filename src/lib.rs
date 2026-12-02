@@ -21,6 +21,8 @@ use tokio::{
 };
 
 pub async fn run_terminal() -> anyhow::Result<()> {
+    install_panic_hook();
+
     let args = Args::parse();
 
     match args.command {
@@ -135,7 +137,7 @@ async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
         log_sender.clone(),
     )?);
 
-    let terminal = Terminal::new();
+    let terminal = Terminal::new().context("Failed to enable raw mode")?;
     let (mut reader, mut writer) = terminal.split();
     writer
         .write_all(b"Connected to serial port. Ctrl+A ? for help.\r\n")
