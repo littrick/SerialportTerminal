@@ -1,7 +1,7 @@
 mod cli;
 mod terminal;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use clap::Parser;
@@ -62,7 +62,9 @@ fn serialport2str(info: &SerialPortInfo) -> String {
 }
 
 async fn connect(name: String, baud_rate: u32) -> anyhow::Result<()> {
-    let port = serialport::new(name, baud_rate).open()?;
+    let port = serialport::new(name, baud_rate)
+        .timeout(Duration::from_millis(10))
+        .open()?;
     let one_port = Arc::new(Mutex::new(port));
     let terminal = Terminal::new();
     let (mut reader, mut writer) = terminal.split();
