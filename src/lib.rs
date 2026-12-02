@@ -1,16 +1,19 @@
 mod cli;
+mod serial;
 mod terminal;
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
 use cli::*;
+use serial::{SerialCmd, SerialConfig, SerialEvent, SerialIo};
 use serialport::{DataBits, FlowControl, Parity, SerialPortInfo, StopBits};
 use terminal::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::Mutex,
+    sync::mpsc,
+    time::{sleep_until, Instant},
 };
 
 pub async fn run_terminal() -> anyhow::Result<()> {
@@ -97,89 +100,122 @@ async fn connect(args: ConnectArgs) -> anyhow::Result<()> {
         anyhow::bail!("--rts cannot be used together with --flow-control hardware");
     }
 
-    let mut builder = serialport::new(&args.port, args.baud_rate)
-        .data_bits(data_bits)
-        .parity(parity)
-        .stop_bits(stop_bits)
-        .flow_control(flow_control)
-        .timeout(Duration::from_millis(10));
-    if let Some(dtr) = dtr {
-        builder = builder.dtr_on_open(dtr);
-    }
+    let config = SerialConfig {
+        port: args.port,
+        baud_rate: args.baud_rate,
+        data_bits,
+        parity,
+        stop_bits,
+        flow_control,
+        dtr,
+        rts,
+    };
 
-    let mut port = builder.open()?;
-    if let Some(rts) = rts {
-        port.write_request_to_send(rts)?;
-    }
-    let one_port = Arc::new(Mutex::new(port));
+    let (event_tx, mut event_rx) = mpsc::channel::<SerialEvent>(256);
+    let mut io = Some(SerialIo::start(&config, event_tx.clone())?);
+
     let terminal = Terminal::new();
     let (mut reader, mut writer) = terminal.split();
     writer
-        .write_all(b"Connected to serial port. Press `CTRL+A CTRL+A` to exit.\n")
+        .write_all(b"Connected to serial port. Press `CTRL+A CTRL+A` to exit.\r\n")
         .await?;
+    writer.flush().await?;
 
-    let port = one_port.clone();
-    let read_task = async move {
-        let mut buf = vec![0; 1024];
-        let mut responder = SizeResponder::new();
-        loop {
-            let read_result = {
-                let mut port = port.lock().await;
-                port.read(buf.as_mut_slice())
-            };
+    let mut cmd_tx = io.as_ref().map(|io| io.sender());
+    let mut buf = vec![0u8; 4096];
+    let mut responder = SizeResponder::new();
+    let mut ctl_a_pressed = false;
+    let mut retry_at: Option<Instant> = None;
+    let mut backoff = Duration::from_millis(500);
 
-            match read_result {
-                Ok(0) => {}
-                Ok(len) => {
-                    let (forward, replies) = responder.filter(&buf[..len]);
-                    if !forward.is_empty() {
-                        writer.write_all(&forward).await.unwrap();
-                        writer.flush().await.unwrap();
-                    }
-                    if !replies.is_empty() {
-                        let mut port = port.lock().await;
-                        for reply in replies {
-                            port.write_all(&reply).unwrap();
-                            port.flush().unwrap();
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                Err(e) => {
-                    eprintln!("Error: {}", e);
+    loop {
+        let retry_deadline = retry_at;
+
+        tokio::select! {
+            read = reader.read(&mut buf) => {
+                let n = read?;
+                if n == 0 {
                     break;
                 }
-            }
-            tokio::task::yield_now().await;
-        }
-    };
 
-    let port = one_port.clone();
-    let write_task = async move {
-        let mut buf = vec![0; 1024];
-        let mut ctl_a_pressed = false;
-        loop {
-            let n = reader.read(buf.as_mut_slice()).await.unwrap();
-            if n > 0 {
                 if n == 1 {
                     if ctl_a_pressed && buf[0] == 0x01 {
-                        println!("Ctrl+A Ctrl+A detected. Exiting...");
+                        writer
+                            .write_all(b"\r\nCtrl+A Ctrl+A detected. Exiting...\r\n")
+                            .await?;
+                        writer.flush().await?;
                         break;
                     }
-                    ctl_a_pressed = buf[0] == 0x01; // Ctrl+A
+                    ctl_a_pressed = buf[0] == 0x01;
                 }
 
-                let mut port = port.lock().await;
-                port.write_all(&buf[..n]).unwrap();
-                port.flush().unwrap();
+                let send_failed = match &cmd_tx {
+                    Some(tx) => tx.send(SerialCmd::Write(buf[..n].to_vec())).await.is_err(),
+                    None => true,
+                };
+                if send_failed {
+                    cmd_tx = None;
+                }
+            }
+            event = event_rx.recv() => {
+                match event {
+                    Some(SerialEvent::Data(data)) => {
+                        let (forward, replies) = responder.filter(&data);
+                        if !forward.is_empty() {
+                            writer.write_all(&forward).await?;
+                            writer.flush().await?;
+                        }
+                        if let Some(tx) = &cmd_tx {
+                            for reply in replies {
+                                let _ = tx.send(SerialCmd::Write(reply)).await;
+                            }
+                        }
+                    }
+                    Some(SerialEvent::Disconnected(err)) => {
+                        cmd_tx = None;
+                        drop(io.take());
+                        let msg = format!("\r\n[serial] disconnected: {err}; reconnecting...\r\n");
+                        writer.write_all(msg.as_bytes()).await?;
+                        writer.flush().await?;
+                        retry_at = Some(Instant::now() + backoff);
+                    }
+                    None => {}
+                }
+            }
+            _ = async move {
+                match retry_deadline {
+                    Some(deadline) => sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                retry_at = None;
+                match SerialIo::start(&config, event_tx.clone()) {
+                    Ok(new_io) => {
+                        cmd_tx = Some(new_io.sender());
+                        io = Some(new_io);
+                        backoff = Duration::from_millis(500);
+                        writer
+                            .write_all(b"\r\n[serial] reconnected\r\n")
+                            .await?;
+                        writer.flush().await?;
+                    }
+                    Err(e) => {
+                        let msg = format!("\r\n[serial] reconnect failed: {e}\r\n");
+                        writer.write_all(msg.as_bytes()).await?;
+                        writer.flush().await?;
+                        backoff = std::cmp::min(backoff * 2, Duration::from_secs(5));
+                        retry_at = Some(Instant::now() + backoff);
+                    }
+                }
             }
         }
-    };
-
-    tokio::select! {
-        _ = read_task => {},
-        _ = write_task => {}
     }
+
+    drop(event_rx);
+    drop(cmd_tx);
+    drop(io);
+    drop(reader);
+    drop(writer);
 
     eprintln!("Terminal session ended.");
     Ok(())
